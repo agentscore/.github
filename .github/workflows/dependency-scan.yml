@@ -1,0 +1,67 @@
+name: Dependency scan
+
+# This repository holds the shared dependency-scan action, so its own check
+# runs the action from this checkout against fixtures written at run time:
+# a known-vulnerable pin must fail, a clean pin must pass, and a tree with no
+# dependency file must report nothing to scan. Without the failing case, a scan
+# that read nothing would pass here exactly as a clean one does.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  selftest:
+    name: Dependency scan
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Write fixtures
+        run: |
+          mkdir -p selftest/vulnerable selftest/clean selftest/empty
+          printf 'requests==2.19.0\n' > selftest/vulnerable/requirements.txt
+          printf 'idna==3.20\n' > selftest/clean/requirements.txt
+          printf 'no dependency file here\n' > selftest/empty/README.md
+      - id: vulnerable
+        continue-on-error: true
+        uses: ./dependency-scan
+        with:
+          always: 'true'
+          path: selftest/vulnerable
+      # The outcome alone cannot tell a scan that found the advisory from a
+      # download that failed, so the scan's own output is read too.
+      - name: The vulnerable fixture failed on an advisory
+        env:
+          OUTCOME: ${{ steps.vulnerable.outcome }}
+        run: |
+          [ "$OUTCOME" = failure ] || { echo "::error::the scan passed a known-vulnerable pin (outcome: $OUTCOME)"; exit 1; }
+          grep -Eq 'GHSA-|PYSEC-' "$RUNNER_TEMP/osv-scan.txt" || { echo "::error::the scan failed without reporting an advisory"; exit 1; }
+          echo "the known-vulnerable pin failed the scan on a reported advisory"
+      - id: clean
+        uses: ./dependency-scan
+        with:
+          always: 'true'
+          path: selftest/clean
+      - name: The clean fixture was read
+        run: grep -q '^Scanned .*requirements.txt file and found 1 package' "$RUNNER_TEMP/osv-scan.txt" || { echo "::error::the clean fixture was not scanned"; exit 1; }
+      - id: empty
+        uses: ./dependency-scan
+        with:
+          always: 'true'
+          path: selftest/empty
+      - name: The empty tree found nothing to scan
+        run: grep -q 'No package sources found' "$RUNNER_TEMP/osv-scan.txt" || { echo "::error::the empty tree did not report nothing to scan"; exit 1; }
